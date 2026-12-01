@@ -253,7 +253,7 @@ function PipCardSheet({
     <article className="pip-sheet">
       <div className="pip-sheet-header">
         <div className="pip-sheet-logo">
-          <img src="./OIP.webp" alt="ABB Logo" />
+          <img src="./red_s.svg" alt="ABB Logo" />
         </div>
 
         <div className="pip-sheet-title">
@@ -292,16 +292,7 @@ function PipCardSheet({
             : isSubmitted
               ? "SUBMITTED"
               : "PENDING"}
-          {!!card.leaders?.length && (
-            <div className="pip-sheet-status-leaders">
-              {card.leaders.map(leader => (
-                <div key={leader.role}>
-                  <strong>{leader.role}:</strong>{" "}
-                  {leader.name}
-                </div>
-              ))}
-            </div>
-          )}
+          
         </div>
 
         <div>
@@ -326,7 +317,7 @@ function PipCardSheet({
             <th>Material Description</th>
             <th>Storage Bin / Station</th>
             <th>Physical Count</th>
-            <th>Leader Count</th>
+            <th>Auditor Count</th>
           </tr>
         </thead>
 
@@ -377,13 +368,13 @@ function PipCardSheet({
 
       <div className="pip-signature-section">
         <div className="signature-box">
-          <strong>Auditor Signature: {auditorName || "________________"}</strong>
+          <strong>Auditor Signature: {auditorName || "___________"}</strong>
           <div className="signature-line"></div>
           <span>Date: __________________</span>
         </div>
 
         <div className="signature-box">
-          <strong>Leader Signature: {leaderName || "________________"}</strong>
+          <strong>Leader Signature: {leaderName || "___________"}</strong>
           <div className="signature-line"></div>
           <span>Date: __________________</span>
         </div>
@@ -1419,6 +1410,9 @@ function App() {
   const [batchId, setBatchId] =
     useState<number | null>(null);
 
+  const [slocComplete, setSlocComplete] =
+    useState(false);
+
   const [cards, setCards] =
     useState<PipCard[]>([]);
 
@@ -1555,9 +1549,11 @@ function App() {
   async function loadBatches() {
     try {
       const data: Batch[] =
-        await api("/batches");
+        await api(`/batches?sloc=${encodeURIComponent(sloc)}`);
 
       setBatches(data);
+      const status = await api(`/sloc-status/${encodeURIComponent(sloc)}`);
+      setSlocComplete(Boolean(status.complete));
 
       setBatchId(previous => {
         if (
@@ -2140,6 +2136,11 @@ function App() {
   async function printPipCards(
     kind: "filled" | "blank"
   ) {
+    if (kind === "filled" && slocComplete) {
+      setError("All production areas are complete. Filled cards cannot be printed unless a recount is enabled.");
+      return;
+    }
+
     setBusy(true);
     setError("");
 
@@ -2602,7 +2603,7 @@ function App() {
             <main className="login-screen">
               <form className="login-box" onSubmit={login}>
                 <img
-                  src="./OIP.webp"
+                  src="./red_s.svg"
                   alt="ABB Logo"
                   className="login-logo"
                 />
@@ -2670,7 +2671,7 @@ function App() {
     <main className="login-screen">
       <form className="login-box" onSubmit={login}>
         <img
-          src="./OIP.webp"
+          src="./red_s.svg"
           alt="ABB Logo"
           className="login-logo"
         />
@@ -2735,7 +2736,7 @@ function App() {
       <aside className="sidebar">
         <div className="sidebar-brand">
           <img
-            src="./OIP.webp"
+            src="./red_s.svg"
             alt="ABB Logo"
           />
 
@@ -3137,7 +3138,8 @@ function App() {
                       disabled={
                         busy ||
                         !file ||
-                        !selectedAreaId
+                        !selectedAreaId ||
+                        slocComplete
                       }
                     >
                       Upload Excel & Generate
@@ -3147,7 +3149,7 @@ function App() {
                     <button
                       className="secondary"
                       onClick={generateCardsFromArea}
-                      disabled={busy || !selectedAreaId}
+                      disabled={busy || !selectedAreaId || slocComplete}
                     >
                       Generate PIP Cards from PSA Data
                     </button>
@@ -3211,7 +3213,7 @@ function App() {
                     <button
                       className="secondary"
                       onClick={() => printPipCards("filled")}
-                      disabled={busy || !batchId}
+                      disabled={busy || !batchId || slocComplete}
                     >
                       Print Filled Cards
                     </button>

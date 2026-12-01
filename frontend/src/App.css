@@ -433,10 +433,10 @@
 
 .pip-sheet-logo img {
   display: block;
-  width: 105px;
+  width: 175px;
   max-width: 100%;
-  height: auto;
-  object-fit: contain;
+  height: 75px;
+  object-fit: fill;
 }
 
 .pip-sheet-title {
@@ -880,7 +880,7 @@
   }
 
   .print-only .pip-sheet-logo img {
-    width: 90px;
+    width: 900px;
   }
 
   .print-only .pip-sheet-title h2 {

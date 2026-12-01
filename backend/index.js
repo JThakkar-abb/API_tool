@@ -46,8 +46,10 @@ let nextBatchId = 1;
 let nextCardId = 1;
 let nextLineId = 1;
 
-function addGeneratedBatch({ sloc, area, areaId, leaders = [] }) {
-  const id = nextBatchId++;
+function addGeneratedBatch({ sloc, area, areaId, leaders = [], id: requestedId = null }) {
+  const id = Number.isSafeInteger(requestedId) && requestedId > 0
+    ? requestedId
+    : nextBatchId++;
   const batch = {
     id,
     sloc,
@@ -60,6 +62,54 @@ function addGeneratedBatch({ sloc, area, areaId, leaders = [] }) {
 
   generatedBatches.set(id, batch);
   return batch;
+}
+
+async function getNextPipBatchId(sloc) {
+  const pool = await getSqlPool();
+  const result = await pool.request()
+    .input("slocPattern", sql.NVarChar, `PIP-${sloc}-%`)
+    .query(`
+      SELECT PIPNum
+      FROM INV.PIP
+      WHERE PIPNum LIKE @slocPattern
+    `);
+
+  let maxId = 0;
+  for (const row of result.recordset || []) {
+    const match = String(row.PIPNum || "").match(/-B(\d+)-/i);
+    if (match) maxId = Math.max(maxId, Number(match[1]) || 0);
+  }
+  for (const batch of generatedBatches.values()) {
+    if (batch.sloc === sloc) maxId = Math.max(maxId, Number(batch.id) || 0);
+  }
+  return maxId + 1;
+}
+
+async function isSlocComplete(sloc) {
+  const pool = await getSqlPool();
+  const result = await pool.request()
+    .input("sloc", sql.NVarChar, sloc)
+    .input("slocPattern", sql.NVarChar, `PIP-${sloc}-%`)
+    .query(`
+      SELECT
+        COALESCE(NULLIF(LTRIM(RTRIM(a.SubArea)), ''), NULLIF(LTRIM(RTRIM(a.Area)), ''), 'Unassigned') AS area,
+        COUNT(p.PIPNum) AS cardCount,
+        SUM(CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(p.Status, '')))) = 'confirmed' THEN 1 ELSE 0 END) AS confirmedCardCount
+      FROM INV.Areas a
+      LEFT JOIN INV.PIP p
+        ON p.PIPNum LIKE @slocPattern
+       AND COALESCE(NULLIF(LTRIM(RTRIM(p.SubArea)), ''), NULLIF(LTRIM(RTRIM(p.Area)), ''), 'Unassigned')
+          = COALESCE(NULLIF(LTRIM(RTRIM(a.SubArea)), ''), NULLIF(LTRIM(RTRIM(a.Area)), ''), 'Unassigned')
+       AND p.PIPNum NOT LIKE '%-BL%'
+      WHERE a.InventoryLocation = @sloc
+      GROUP BY COALESCE(NULLIF(LTRIM(RTRIM(a.SubArea)), ''), NULLIF(LTRIM(RTRIM(a.Area)), ''), 'Unassigned')
+    `);
+
+  const rows = result.recordset || [];
+  return rows.length > 0 && rows.every(row =>
+    Number(row.cardCount) > 0 &&
+    Number(row.confirmedCardCount) === Number(row.cardCount)
+  );
 }
 
 function getGeneratedBatch(batchId) {
@@ -1767,6 +1817,12 @@ app.post("/api/area-cards", requireManager, async (req, res) => {
       return res.status(400).json({ message: "Select a Production Supply Area" });
     }
 
+    if (await isSlocComplete(location)) {
+      return res.status(409).json({
+        message: "All production areas are complete. Generate recounts or blank cards only."
+      });
+    }
+
     const { area, materials } = await fetchProductionAreaMaterials(location, areaId);
 
     if (!materials.length) {
@@ -1785,7 +1841,8 @@ app.post("/api/area-cards", requireManager, async (req, res) => {
       sloc: location,
       area: area.strName,
       areaId: area.id,
-      leaders: getAreaLeaders(area)
+      leaders: getAreaLeaders(area),
+      id: await getNextPipBatchId(location)
     });
 
     const result = createCardsFromMaterials({
@@ -1858,6 +1915,12 @@ app.post(
 
       if (!Number.isSafeInteger(areaId) || areaId <= 0) {
         return res.status(400).json({ message: "Select a Production Supply Area" });
+      }
+
+      if (await isSlocComplete(sloc)) {
+        return res.status(409).json({
+          message: "All production areas are complete. Generate recounts or blank cards only."
+        });
       }
 
       const area = await findArea(areaId);
@@ -1963,7 +2026,8 @@ app.post(
         sloc,
         area: area.strName,
         areaId: area.id,
-        leaders: getAreaLeaders(area)
+        leaders: getAreaLeaders(area),
+        id: await getNextPipBatchId(sloc)
       });
 
       const result = createCardsFromMaterials({
@@ -2025,17 +2089,110 @@ app.post(
 );
 
 
-app.get("/api/batches", requireManager, (req, res) => {
-  const batches = [...generatedBatches.values()].map(batch => ({
-    id: batch.id,
-    sloc: batch.sloc,
-    area: batch.area,
-    area_id: batch.area_id,
-    leaders: batch.leaders,
-    created_at: batch.created_at
-  })).sort((a, b) => Number(b.id) - Number(a.id));
+app.get("/api/batches", requireManager, async (req, res) => {
+  try {
+    const pool = await getSqlPool();
+    const requestedSloc = clean(req.query.sloc);
+    const slocFilter = LOCATIONS.includes(requestedSloc) ? requestedSloc : null;
 
-  res.json(batches);
+    const pipResult = await pool.request()
+      .input("slocPattern", sql.NVarChar, slocFilter ? `PIP-${slocFilter}-%` : "PIP-%")
+      .query(`
+        SELECT
+          PIPNum AS code,
+          COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area,
+          LOWER(LTRIM(RTRIM(COALESCE(Status, '')))) AS status,
+          LastUpdate AS created_at
+        FROM INV.PIP
+        WHERE PIPNum LIKE @slocPattern
+        ORDER BY PIPNum
+      `);
+
+    const batchesByKey = new Map();
+    for (const row of pipResult.recordset || []) {
+      const code = clean(row.code).toUpperCase();
+      const slocMatch = code.match(/^PIP-(\d+)-/i);
+      const batchMatch = code.match(/-B(\d+)-/i);
+      if (!slocMatch || !batchMatch) continue;
+
+      const sloc = slocMatch[1];
+      if (slocFilter && sloc !== slocFilter) continue;
+      const batchId = Number(batchMatch[1]);
+      const key = `${sloc}:${batchId}`;
+      const areaMatch = code.match(/^PIP-\d+-(\d+)-/i);
+      const areaId = areaMatch ? Number(areaMatch[1]) : null;
+
+      if (!batchesByKey.has(key)) {
+        batchesByKey.set(key, {
+          id: batchId,
+          sloc,
+          area: clean(row.area) || "Unassigned",
+          area_id: areaId,
+          leaders: [],
+          created_at: row.created_at ? new Date(row.created_at).toISOString() : null
+        });
+      }
+    }
+
+    for (const batch of generatedBatches.values()) {
+      if (slocFilter && batch.sloc !== slocFilter) continue;
+      batchesByKey.set(`${batch.sloc}:${batch.id}`, {
+        id: batch.id,
+        sloc: batch.sloc,
+        area: batch.area,
+        area_id: batch.area_id,
+        leaders: batch.leaders,
+        created_at: batch.created_at
+      });
+    }
+
+    const allAreaRequest = pool.request();
+    if (slocFilter) allAreaRequest.input("sloc", sql.NVarChar, slocFilter);
+    const areaRows = await allAreaRequest.query(`
+      SELECT COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area
+      FROM INV.Areas
+      ${slocFilter ? "WHERE InventoryLocation = @sloc" : ""}
+    `);
+
+    const pipStatusRequest = pool.request();
+    if (slocFilter) pipStatusRequest.input("slocPattern", sql.NVarChar, `PIP-${slocFilter}-%`);
+    const pipStatusRows = await pipStatusRequest.query(`
+      SELECT
+        COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area,
+        PIPNum AS code,
+        LOWER(LTRIM(RTRIM(COALESCE(Status, '')))) AS status
+      FROM INV.PIP
+      ${slocFilter ? "WHERE PIPNum LIKE @slocPattern" : ""}
+    `);
+
+    const expectedAreas = new Set((areaRows.recordset || []).map(row => clean(row.area)).filter(Boolean));
+    const pipByArea = new Map();
+    for (const row of pipStatusRows.recordset || []) {
+      if (/-BL\d*$/i.test(clean(row.code))) continue;
+      const area = clean(row.area);
+      const rows = pipByArea.get(area) || [];
+      rows.push(row);
+      pipByArea.set(area, rows);
+    }
+
+    const batches = [...batchesByKey.values()].sort((a, b) => b.id - a.id);
+    res.json(batches);
+  } catch (error) {
+    console.error("Batch reconstruction failed:", error.message);
+    res.status(503).json({ message: "Unable to load PIP batches" });
+  }
+});
+
+app.get("/api/sloc-status/:sloc", requireManager, async (req, res) => {
+  const sloc = clean(req.params.sloc);
+  if (!LOCATIONS.includes(sloc)) {
+    return res.status(400).json({ message: "Invalid Storage Location" });
+  }
+
+  res.json({
+    sloc,
+    complete: await isSlocComplete(sloc)
+  });
 });
 
 app.post(
@@ -2093,7 +2250,8 @@ app.post(
         sloc: location,
         area: areaName,
         areaId,
-        leaders
+        leaders,
+        id: await getNextPipBatchId(location)
       });
 
       const pool = await getSqlPool();
@@ -2200,24 +2358,67 @@ app.get(
   "/api/batches/:id/cards",
   requireManager,
   async (req, res) => {
-    const batch = getGeneratedBatch(Number(req.params.id));
+    const batchId = Number(req.params.id);
+    const batch = getGeneratedBatch(batchId);
 
-    if (!batch) {
-      return res.status(404).json({
-        message: "Audit batch not found"
-      });
+    if (batch) {
+      return res.json(
+        batch.cards.map(card => ({
+          ...card,
+          sloc: batch.sloc,
+          area: batch.area,
+          area_id: batch.area_id,
+          leaders: card.leaders || batch.leaders,
+          lines: card.lines || []
+        }))
+      );
     }
 
-    res.json(
-      batch.cards.map(card => ({
-        ...card,
-        sloc: batch.sloc,
-        area: batch.area,
-        area_id: batch.area_id,
-        leaders: card.leaders || batch.leaders,
-        lines: card.lines || []
-      }))
-    );
+    try {
+      const pool = await getSqlPool();
+      const result = await pool.request()
+        .input("batchSuffix", sql.VarChar(32), `-B${String(batchId).padStart(4, "0")}-`)
+        .query(`
+          SELECT
+            ID AS id,
+            PIPNum AS code,
+            COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area,
+            COALESCE(Status, 'pending') AS status,
+            CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(Status, '')))) = 'confirmed' THEN LastUpdate ELSE NULL END AS submitted_at,
+            LastUpdate AS created_at
+          FROM INV.PIP
+          WHERE PIPNum LIKE '%'+@batchSuffix+'%'
+          ORDER BY PIPNum
+        `);
+
+      const cards = [];
+      for (const row of result.recordset || []) {
+        const code = clean(row.code);
+        const slocMatch = code.match(/^PIP-(\d+)-/i);
+        const areaIdMatch = code.match(/^PIP-\d+-(\d+)-/i);
+        cards.push({
+          id: Number(row.id),
+          batch_id: batchId,
+          code,
+          kind: /-BL\d*$/i.test(code) ? "blank" : "filled",
+          submitted_at: row.submitted_at,
+          created_at: row.created_at,
+          sloc: slocMatch?.[1] || "",
+          area: clean(row.area),
+          area_id: areaIdMatch ? Number(areaIdMatch[1]) : null,
+          leaders: [],
+          lines: await getSqlLines(code)
+        });
+      }
+
+      if (!cards.length) {
+        return res.status(404).json({ message: "Audit batch not found" });
+      }
+      res.json(cards);
+    } catch (error) {
+      console.error("Batch card reconstruction failed:", error.message);
+      res.status(503).json({ message: "Unable to load PIP cards for this batch" });
+    }
   }
 );
 
