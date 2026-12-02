@@ -42,14 +42,36 @@ if (missingEnvironment.length) {
 }
 
 const generatedBatches = new Map();
-let nextBatchId = 1;
 let nextCardId = 1;
 let nextLineId = 1;
+let nextBatchId = null;
+let nextBatchInitialization = null;
 
-function addGeneratedBatch({ sloc, area, areaId, leaders = [], id: requestedId = null }) {
-  const id = Number.isSafeInteger(requestedId) && requestedId > 0
-    ? requestedId
-    : nextBatchId++;
+async function getNextPipBatchId() {
+  if (nextBatchId === null) {
+    if (!nextBatchInitialization) {
+      nextBatchInitialization = (async () => {
+        const pool = await getSqlPool();
+        const result = await pool.request()
+          .query("SELECT PIPNum FROM INV.PIP WHERE PIPNum LIKE 'PIP-%'");
+
+        let maxId = 0;
+        for (const row of result.recordset || []) {
+          const match = String(row.PIPNum || "").match(/-B(\d+)-/i);
+          if (match) maxId = Math.max(maxId, Number(match[1]) || 0);
+        }
+        nextBatchId = maxId + 1;
+      })().finally(() => {
+        nextBatchInitialization = null;
+      });
+    }
+    await nextBatchInitialization;
+  }
+
+  return nextBatchId++;
+}
+
+function addGeneratedBatch({ sloc, area, areaId, leaders = [], id }) {
   const batch = {
     id,
     sloc,
@@ -62,27 +84,6 @@ function addGeneratedBatch({ sloc, area, areaId, leaders = [], id: requestedId =
 
   generatedBatches.set(id, batch);
   return batch;
-}
-
-async function getNextPipBatchId(sloc) {
-  const pool = await getSqlPool();
-  const result = await pool.request()
-    .input("slocPattern", sql.NVarChar, `PIP-${sloc}-%`)
-    .query(`
-      SELECT PIPNum
-      FROM INV.PIP
-      WHERE PIPNum LIKE @slocPattern
-    `);
-
-  let maxId = 0;
-  for (const row of result.recordset || []) {
-    const match = String(row.PIPNum || "").match(/-B(\d+)-/i);
-    if (match) maxId = Math.max(maxId, Number(match[1]) || 0);
-  }
-  for (const batch of generatedBatches.values()) {
-    if (batch.sloc === sloc) maxId = Math.max(maxId, Number(batch.id) || 0);
-  }
-  return maxId + 1;
 }
 
 async function isSlocComplete(sloc) {
@@ -1109,7 +1110,7 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
     const existingTicket = await pool.request()
       .input("pipNum", sql.NVarChar, sqlPipNum)
       .input("ticketNumber", sql.Int, ticketNumber || 0)
-      .query("SELECT TOP 1 ID FROM INV.Tickets WHERE PIPNum = @pipNum AND TicketNumber = @ticketNumber");
+      .query("SELECT TOP 1 PipNum+'-'+CAST(TicketNumber AS NVARCHAR(20)) AS ID FROM INV.Tickets WHERE PIPNum = @pipNum AND TicketNumber = @ticketNumber");
 
     if (existingTicket.recordset.length) {
       await pool.request()
@@ -1393,56 +1394,80 @@ function createCardsFromMaterials({ batchId, sloc, areaId, materials, leaders })
   };
 }
 
-app.post("/api/login", async (req, res) => {
+app.post("/api/windows-login", async (req, res) => {
   const windowsUsername = getIisWindowsIdentity(req);
+  if (!windowsUsername) {
+    return res.status(401).json({
+      message: "Windows authentication is unavailable"
+    });
+  }
+
   let user = null;
+  try {
+    user = await findWindowsUser(windowsUsername);
+  } catch (error) {
+    console.error("Windows user lookup failed:", error.message);
+    return res.status(503).json({
+      message: "Unable to verify the Windows user"
+    });
+  }
 
-  if (windowsUsername) {
-    try {
-      user = await findWindowsUser(windowsUsername);
-    } catch (error) {
-      console.error("Windows user lookup failed:", error.message);
-      return res.status(503).json({
-        message: "Unable to verify the Windows user"
-      });
-    }
+  if (!user) {
+    writeLog({
+      activity: "login_failed",
+      userName: windowsUsername,
+      message: "Windows account missing or role not authorized"
+    });
 
-    if (!user) {
+    return res.status(401).json({
+      message: "Your Windows account is not authorized"
+    });
+  }
+
+  req.session.regenerate(error => {
+    if (error) {
       writeLog({
-        activity: "login_failed",
-        userName: windowsUsername,
-        message: "Windows account missing or role not authorized"
+        activity: "login_error",
+        userName: user.username,
+        message: "Session regeneration failed during Windows login"
       });
-
-      return res.status(403).json({
-        message: "Your Windows account is not authorized"
-      });
+      return res.status(500).json({ message: "Login failed" });
     }
-  } else if (!IS_PRODUCTION) {
-    const { username, password } = req.body || {};
 
-    user = localUsers.find(
-      item => item.username === username
-    );
+    req.session.user = {
+      username: user.username,
+      role: user.role
+    };
 
-    if (
-      !user ||
-      typeof password !== "string" ||
-      !bcrypt.compareSync(password, user.hash)
-    ) {
-      writeLog({
-        activity: "login_failed",
-        userName: typeof username === "string" ? username : "unknown",
-        message: "Invalid username or password"
-      });
+    writeLog({
+      activity: "login",
+      userName: user.username,
+      message: "User signed in with Windows authentication"
+    });
 
-      return res.status(401).json({
-        message: "Invalid username or password"
-      });
-    }
-  } else {
-    return res.status(403).json({
-      message: "Windows authentication is required"
+    res.json(req.session.user);
+  });
+});
+
+app.post("/api/login", async (req, res) => {
+  const { username, password } = req.body || {};
+  const user = localUsers.find(
+    item => item.username === username
+  );
+
+  if (
+    !user ||
+    typeof password !== "string" ||
+    !bcrypt.compareSync(password, user.hash)
+  ) {
+    writeLog({
+      activity: "login_failed",
+      userName: typeof username === "string" ? username : "unknown",
+      message: "Invalid username or password"
+    });
+
+    return res.status(401).json({
+      message: "Invalid username or password"
     });
   }
 
@@ -1837,12 +1862,13 @@ app.post("/api/area-cards", requireManager, async (req, res) => {
       });
     }
 
+    const batchId = await getNextPipBatchId();
     const batch = addGeneratedBatch({
       sloc: location,
       area: area.strName,
       areaId: area.id,
       leaders: getAreaLeaders(area),
-      id: await getNextPipBatchId(location)
+      id: batchId
     });
 
     const result = createCardsFromMaterials({
@@ -1854,27 +1880,16 @@ app.post("/api/area-cards", requireManager, async (req, res) => {
 
     addGeneratedCards({ batchId: batch.id, cards: result.cards });
 
-    try {
-      for (const [cardIndex, card] of (result.cards || []).entries()) {
-        await syncCardToInventoryTables({
-          cardCode: card.code,
-          areaName: area.strName,
-          subArea: area.SubArea || area.Area || area.strName,
-          userName: req.session.user?.username,
-          lines: card.lines || [],
-          cardIndex
-        });
-      }
-    } catch (error) {
-      console.error("Inventory sync failed:", error.message);
-      writeLog({
-        activity: "error_generating_cards",
+    for (const [cardIndex, card] of (result.cards || []).entries()) {
+      await syncCardToInventoryTables({
+        cardCode: card.code,
+        areaName: area.strName,
+        subArea: area.SubArea || area.Area || area.strName,
         userName: req.session.user?.username,
-        pip: `${area.strName} (${location})`,
-        message: error.message || "Unable to sync generated PIP cards to INV.PIP / INV.Tickets"
+        lines: card.lines || [],
+        cardIndex
       });
     }
-
     writeLog({
       activity: "pip_card_generated",
       userName: req.session.user?.username,
@@ -1891,7 +1906,7 @@ app.post("/api/area-cards", requireManager, async (req, res) => {
     });
   } catch (error) {
     console.error("Area card generation failed:", error.message);
-    res.status(400).json({
+    res.status(error.statusCode || 500).json({
       message: error.message || "Unable to generate PIP cards for this production area"
     });
   }
@@ -2022,12 +2037,13 @@ app.post(
         throw new Error(`No materials found for SLoc ${sloc}`);
       }
 
+      const batchId = await getNextPipBatchId();
       const batch = addGeneratedBatch({
         sloc,
         area: area.strName,
         areaId: area.id,
         leaders: getAreaLeaders(area),
-        id: await getNextPipBatchId(sloc)
+        id: batchId
       });
 
       const result = createCardsFromMaterials({
@@ -2039,27 +2055,16 @@ app.post(
 
       addGeneratedCards({ batchId: batch.id, cards: result.cards });
 
-      try {
-        for (const [cardIndex, card] of (result.cards || []).entries()) {
-          await syncCardToInventoryTables({
-            cardCode: card.code,
-            areaName: area.strName,
-            subArea: area.SubArea || area.Area || area.strName,
-            userName: req.session.user?.username,
-            lines: card.lines || [],
-            cardIndex
-          });
-        }
-      } catch (error) {
-        console.error("Import inventory sync failed:", error.message);
-        writeLog({
-          activity: "error_generating_cards",
+      for (const [cardIndex, card] of (result.cards || []).entries()) {
+        await syncCardToInventoryTables({
+          cardCode: card.code,
+          areaName: area.strName,
+          subArea: area.SubArea || area.Area || area.strName,
           userName: req.session.user?.username,
-          pip: area.strName,
-          message: error.message || "Unable to sync imported materials to INV.PIP / INV.Tickets"
+          lines: card.lines || [],
+          cardIndex
         });
       }
-
       writeLog({
         activity: "material_inputted",
         userName: req.session.user?.username,
@@ -2083,7 +2088,7 @@ app.post(
         message: error.message
       });
 
-      res.status(400).json({ message: error.message });
+      res.status(error.statusCode || 500).json({ message: error.message });
     }
   }
 );
@@ -2095,90 +2100,55 @@ app.get("/api/batches", requireManager, async (req, res) => {
     const requestedSloc = clean(req.query.sloc);
     const slocFilter = LOCATIONS.includes(requestedSloc) ? requestedSloc : null;
 
-    const pipResult = await pool.request()
-      .input("slocPattern", sql.NVarChar, slocFilter ? `PIP-${slocFilter}-%` : "PIP-%")
-      .query(`
-        SELECT
-          PIPNum AS code,
-          COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area,
-          LOWER(LTRIM(RTRIM(COALESCE(Status, '')))) AS status,
-          LastUpdate AS created_at
-        FROM INV.PIP
-        WHERE PIPNum LIKE @slocPattern
-        ORDER BY PIPNum
-      `);
+    const request = pool.request();
+    if (slocFilter) request.input("slocPattern", sql.NVarChar, `PIP-${slocFilter}-%`);
+
+    const result = await request.query(`
+      SELECT
+        PIPNum AS code,
+        COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area,
+        LastUpdate AS created_at
+      FROM INV.PIP
+      ${slocFilter ? "WHERE PIPNum LIKE @slocPattern" : "WHERE PIPNum LIKE 'PIP-%'"}
+      ORDER BY PIPNum DESC
+    `);
 
     const batchesByKey = new Map();
-    for (const row of pipResult.recordset || []) {
+    for (const row of result.recordset || []) {
       const code = clean(row.code).toUpperCase();
       const slocMatch = code.match(/^PIP-(\d+)-/i);
       const batchMatch = code.match(/-B(\d+)-/i);
       if (!slocMatch || !batchMatch) continue;
 
-      const sloc = slocMatch[1];
-      if (slocFilter && sloc !== slocFilter) continue;
       const batchId = Number(batchMatch[1]);
-      const key = `${sloc}:${batchId}`;
+      const key = `${slocMatch[1]}:${batchId}`;
+      if (batchesByKey.has(key)) continue;
+
       const areaMatch = code.match(/^PIP-\d+-(\d+)-/i);
       const areaId = areaMatch ? Number(areaMatch[1]) : null;
-
-      if (!batchesByKey.has(key)) {
-        batchesByKey.set(key, {
-          id: batchId,
-          sloc,
-          area: clean(row.area) || "Unassigned",
-          area_id: areaId,
-          leaders: [],
-          created_at: row.created_at ? new Date(row.created_at).toISOString() : null
-        });
-      }
-    }
-
-    for (const batch of generatedBatches.values()) {
-      if (slocFilter && batch.sloc !== slocFilter) continue;
-      batchesByKey.set(`${batch.sloc}:${batch.id}`, {
-        id: batch.id,
-        sloc: batch.sloc,
-        area: batch.area,
-        area_id: batch.area_id,
-        leaders: batch.leaders,
-        created_at: batch.created_at
+      batchesByKey.set(key, {
+        id: batchId,
+        sloc: slocMatch[1],
+        area: clean(row.area) || "Unassigned",
+        area_id: areaId,
+        leaders: [],
+        created_at: row.created_at ? new Date(row.created_at).toISOString() : null
       });
     }
 
-    const allAreaRequest = pool.request();
-    if (slocFilter) allAreaRequest.input("sloc", sql.NVarChar, slocFilter);
-    const areaRows = await allAreaRequest.query(`
-      SELECT COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area
-      FROM INV.Areas
-      ${slocFilter ? "WHERE InventoryLocation = @sloc" : ""}
-    `);
-
-    const pipStatusRequest = pool.request();
-    if (slocFilter) pipStatusRequest.input("slocPattern", sql.NVarChar, `PIP-${slocFilter}-%`);
-    const pipStatusRows = await pipStatusRequest.query(`
-      SELECT
-        COALESCE(NULLIF(LTRIM(RTRIM(SubArea)), ''), NULLIF(LTRIM(RTRIM(Area)), ''), 'Unassigned') AS area,
-        PIPNum AS code,
-        LOWER(LTRIM(RTRIM(COALESCE(Status, '')))) AS status
-      FROM INV.PIP
-      ${slocFilter ? "WHERE PIPNum LIKE @slocPattern" : ""}
-    `);
-
-    const expectedAreas = new Set((areaRows.recordset || []).map(row => clean(row.area)).filter(Boolean));
-    const pipByArea = new Map();
-    for (const row of pipStatusRows.recordset || []) {
-      if (/-BL\d*$/i.test(clean(row.code))) continue;
-      const area = clean(row.area);
-      const rows = pipByArea.get(area) || [];
-      rows.push(row);
-      pipByArea.set(area, rows);
+    const batches = [...batchesByKey.values()];
+    for (const batch of batches) {
+      if (batch.area_id) {
+        const area = await findArea(batch.area_id);
+        batch.leaders = getAreaLeaders(area);
+      }
     }
 
-    const batches = [...batchesByKey.values()].sort((a, b) => b.id - a.id);
-    res.json(batches);
+    res.json(batches.sort((a, b) =>
+      a.sloc === b.sloc ? b.id - a.id : a.sloc.localeCompare(b.sloc)
+    ));
   } catch (error) {
-    console.error("Batch reconstruction failed:", error.message);
+    console.error("PIP batch load failed:", error.message);
     res.status(503).json({ message: "Unable to load PIP batches" });
   }
 });
@@ -2246,12 +2216,13 @@ app.post(
         leaders = getAreaLeaders(area);
       }
 
+      const batchId = await getNextPipBatchId();
       batch = addGeneratedBatch({
         sloc: location,
         area: areaName,
         areaId,
         leaders,
-        id: await getNextPipBatchId(location)
+        id: batchId
       });
 
       const pool = await getSqlPool();
@@ -2326,7 +2297,6 @@ app.post(
       }
 
       batch.cards.push(...createdCards.map(({ card }) => card));
-
       writeLog({
         activity: "blank_cards_generated",
         userName: req.session.user?.username,
@@ -2336,9 +2306,6 @@ app.post(
 
       res.json({ batchId: batch.id, area: batch.area, generated });
     } catch (error) {
-      if (batch) {
-        generatedBatches.delete(batch.id);
-      }
       console.error("Blank card persistence failed:", error.message);
       writeLog({
         activity: "error_generating_cards",
@@ -2346,7 +2313,7 @@ app.post(
         pip: batch?.area || areaName,
         message: `Blank card persistence failed: ${error.message}`
       });
-      res.status(500).json({
+      res.status(error.statusCode || 500).json({
         message: `Unable to persist blank cards to INV.PIP and INV.Tickets: ${error.message}`
       });
     }
@@ -2359,25 +2326,16 @@ app.get(
   requireManager,
   async (req, res) => {
     const batchId = Number(req.params.id);
-    const batch = getGeneratedBatch(batchId);
-
-    if (batch) {
-      return res.json(
-        batch.cards.map(card => ({
-          ...card,
-          sloc: batch.sloc,
-          area: batch.area,
-          area_id: batch.area_id,
-          leaders: card.leaders || batch.leaders,
-          lines: card.lines || []
-        }))
-      );
+    const sloc = clean(req.query.sloc);
+    if (sloc && !LOCATIONS.includes(sloc)) {
+      return res.status(400).json({ message: "Invalid Storage Location" });
     }
 
     try {
       const pool = await getSqlPool();
       const result = await pool.request()
         .input("batchSuffix", sql.VarChar(32), `-B${String(batchId).padStart(4, "0")}-`)
+        .input("slocPattern", sql.NVarChar, sloc ? `PIP-${sloc}-%` : "PIP-%")
         .query(`
           SELECT
             ID AS id,
@@ -2388,6 +2346,7 @@ app.get(
             LastUpdate AS created_at
           FROM INV.PIP
           WHERE PIPNum LIKE '%'+@batchSuffix+'%'
+            AND PIPNum LIKE @slocPattern
           ORDER BY PIPNum
         `);
 
@@ -2396,6 +2355,8 @@ app.get(
         const code = clean(row.code);
         const slocMatch = code.match(/^PIP-(\d+)-/i);
         const areaIdMatch = code.match(/^PIP-\d+-(\d+)-/i);
+        const areaId = areaIdMatch ? Number(areaIdMatch[1]) : null;
+        const area = areaId ? await findArea(areaId) : null;
         cards.push({
           id: Number(row.id),
           batch_id: batchId,
@@ -2405,8 +2366,8 @@ app.get(
           created_at: row.created_at,
           sloc: slocMatch?.[1] || "",
           area: clean(row.area),
-          area_id: areaIdMatch ? Number(areaIdMatch[1]) : null,
-          leaders: [],
+          area_id: areaId,
+          leaders: getAreaLeaders(area),
           lines: await getSqlLines(code)
         });
       }

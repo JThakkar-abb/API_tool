@@ -1492,12 +1492,8 @@ function App() {
       .then(setUser)
       .catch(async () => {
         try {
-          const authenticatedUser = await api("/login", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({})
+          const authenticatedUser = await api("/windows-login", {
+            method: "POST"
           });
 
           setUser(authenticatedUser);
@@ -2045,7 +2041,7 @@ function App() {
     }
 
     return api(
-      `/batches/${batchId}/cards`
+      `/batches/${batchId}/cards?sloc=${encodeURIComponent(sloc)}`
     );
   }
 
@@ -2103,12 +2099,12 @@ function App() {
         })
       });
 
-      const updatedBatches: Batch[] = await api("/batches");
+      const updatedBatches: Batch[] = await api(`/batches?sloc=${encodeURIComponent(sloc)}`);
       setBatches(updatedBatches);
       setBatchId(result.batchId);
 
       const updated: PipCard[] = await api(
-        `/batches/${result.batchId}/cards`
+        `/batches/${result.batchId}/cards?sloc=${encodeURIComponent(sloc)}`
       );
 
       setCards(updated);
@@ -2136,6 +2132,11 @@ function App() {
   async function printPipCards(
     kind: "filled" | "blank"
   ) {
+    if (!batchId) {
+      setError("Select an audit batch.");
+      return;
+    }
+
     if (kind === "filled" && slocComplete) {
       setError("All production areas are complete. Filled cards cannot be printed unless a recount is enabled.");
       return;
@@ -2163,7 +2164,6 @@ function App() {
       }
 
       setPrintCards(chosen);
-
       window.setTimeout(() => {
         window.print();
       }, 500);
