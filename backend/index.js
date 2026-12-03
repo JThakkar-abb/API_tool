@@ -3647,175 +3647,69 @@ app.get("/api/finance/uploads", requireFinance, async (req, res) => {
    FINANCE MATERIAL RECONCILIATION
 ========================================= */
 
-const financePips = `
-  SELECT
-    PIPNum,
-    LOWER(LTRIM(RTRIM(COALESCE(Status, '')))) AS status,
-    COALESCE(
-      NULLIF(LTRIM(RTRIM(Area)), ''),
-      NULLIF(LTRIM(RTRIM(SubArea)), ''),
-      'Unassigned'
-    ) AS area
-  FROM INV.PIP
-  WHERE PIPNum LIKE 'PIP-' + @sloc + '-%'
-`;
-
-async function readFinanceReconciliation(
-  connection,
-  sloc,
-  uploadId,
-  psa,
-  material = null
-) {
-  const sapQuery = uploadId === null
-    ? `
-      SELECT
-        CAST(NULL AS NVARCHAR(100)) AS material,
-        CAST(NULL AS DECIMAL(28, 8)) AS sap_qty,
-        CAST(NULL AS DECIMAL(28, 8)) AS sap_cost,
-        CAST(NULL AS CHAR(3)) AS currency
-      WHERE 1 = 0
-    `
-    : `
-      SELECT
-        Material AS material,
-        SUM(SapQty) AS sap_qty,
-        SUM(SapValue) AS sap_cost,
-        MIN(Currency) AS currency
-      FROM INV.FinanceInventory
-      WHERE UploadID = @uploadId
-        AND SLoc = @sloc
-        AND (@material IS NULL OR Material = @material)
-      GROUP BY Material
-    `;
-
+async function readFinanceReconciliation(connection, material = null) {
   const result = await connection.request()
-    .input("sloc", sql.NVarChar(16), sloc)
-    .input("psa", sql.NVarChar(256), psa)
-    .input("uploadId", sql.Int, uploadId)
     .input("material", sql.NVarChar(100), material)
     .query(`
-      WITH Pips AS (${financePips}),
-      IncompleteAreas AS (
-        SELECT DISTINCT area
-        FROM Pips
-        WHERE status NOT IN ('confirmed', 'rc pending')
-      ),
-      Tickets AS (
+      WITH Counted AS (
         SELECT
-          t.PIPNum,
-          t.TicketNumber,
-          p.area,
-          LTRIM(RTRIM(t.Material)) AS material,
-          LOWER(LTRIM(RTRIM(COALESCE(t.Status, '')))) AS status,
-          p.status AS pip_status,
-          COALESCE(t.Recount, 0) AS recount,
-          CASE WHEN i.area IS NULL THEN 0 ELSE 1 END AS incomplete_area
-        FROM Pips p
-        JOIN INV.Tickets t ON t.PIPNum = p.PIPNum
-        LEFT JOIN IncompleteAreas i ON i.area = p.area
-        WHERE NULLIF(LTRIM(RTRIM(t.Material)), '') IS NOT NULL
-          AND LOWER(LTRIM(RTRIM(COALESCE(t.Status, '')))) <> 'voided'
-          AND LOWER(LTRIM(RTRIM(COALESCE(t.TypeOfAdd, 'cancelled'))))
-              NOT IN ('po', 'cancelled')
-          AND (@material IS NULL OR LTRIM(RTRIM(t.Material)) = @material)
-      ),
-      ActiveCounts AS (
-        SELECT
-          PI_Card,
-          TicketNumber,
           LTRIM(RTRIM(Material)) AS material,
-          COUNT(*) AS row_count,
-          MAX(PI_Card_Qty) AS qty,
-          MAX(MaterialCost) AS cost
+          SUM(PI_Card_Qty) AS counted_qty,
+          SUM(MaterialCost) AS counted_cost
         FROM INV.BOM_Complex_Catalog
-        WHERE PI_Card LIKE 'PIP-' + @sloc + '-%'
+        WHERE NULLIF(LTRIM(RTRIM(Material)), '') IS NOT NULL
           AND LOWER(LTRIM(RTRIM(COALESCE(Status, ''))))
               NOT IN ('cancelled', 'canceled')
           AND (@material IS NULL OR LTRIM(RTRIM(Material)) = @material)
-        GROUP BY PI_Card, TicketNumber, LTRIM(RTRIM(Material))
+        GROUP BY LTRIM(RTRIM(Material))
       ),
-      Audited AS (
+      Stock AS (
         SELECT
-          t.material,
-          SUM(CASE WHEN c.row_count = 1 THEN c.qty END) AS counted_qty,
-          SUM(CASE WHEN c.row_count = 1 THEN c.cost END) AS counted_cost,
-          MAX(t.recount) AS requested,
-          MAX(CASE
-            WHEN t.incomplete_area = 1
-              OR t.pip_status <> 'confirmed'
-              OR t.status NOT IN ('confirmed', 'rc confirmed')
-              OR COALESCE(c.row_count, 0) <> 1
-              OR c.qty IS NULL
-            THEN 1 ELSE 0
-          END) AS blocked
-        FROM Tickets t
-        LEFT JOIN ActiveCounts c ON c.PI_Card = t.PIPNum
-          AND c.TicketNumber = t.TicketNumber
-          AND c.material = t.material
-          AND t.status IN ('confirmed', 'rc confirmed', 'rc pending')
-          AND t.pip_status IN ('confirmed', 'rc pending')
-        WHERE t.area = @psa
-        GROUP BY t.material
-        HAVING MAX(CASE
-          WHEN t.pip_status IN ('confirmed', 'rc pending')
-            AND t.status IN ('confirmed', 'rc confirmed', 'rc pending')
-          THEN 1 ELSE 0
-        END) = 1
+          LTRIM(RTRIM(Material)) AS material,
+          SUM(COALESCE(UnrestrictedStock, 0)) AS sap_qty,
+          SUM(
+            COALESCE(UnrestrictedStock, 0) *
+            COALESCE(COST, 0)
+          ) AS sap_cost
+        FROM INV.PartUniverse
+        WHERE NULLIF(LTRIM(RTRIM(Material)), '') IS NOT NULL
+          AND (@material IS NULL OR LTRIM(RTRIM(Material)) = @material)
+        GROUP BY LTRIM(RTRIM(Material))
       ),
-      Sap AS (${sapQuery})
+      Requested AS (
+        SELECT
+          LTRIM(RTRIM(Material)) AS material,
+          SUM(CASE WHEN COALESCE(Recount, 0) = 1 THEN 1 ELSE 0 END) AS requested_count
+        FROM INV.Tickets
+        WHERE NULLIF(LTRIM(RTRIM(Material)), '') IS NOT NULL
+          AND (@material IS NULL OR LTRIM(RTRIM(Material)) = @material)
+        GROUP BY LTRIM(RTRIM(Material))
+      )
       SELECT
-        a.material,
-        a.counted_qty,
-        a.counted_cost,
+        c.material,
+        c.counted_qty,
+        c.counted_cost,
         s.sap_qty,
         s.sap_cost,
-        s.currency,
-        COALESCE(a.requested, 0) AS requested,
+        COALESCE(r.requested_count, 0) AS requested,
         CASE
-          WHEN a.blocked = 0
-            AND a.requested = 0
-            AND a.counted_qty <> s.sap_qty
+          WHEN COALESCE(r.requested_count, 0) = 0
+            AND c.counted_qty <> COALESCE(s.sap_qty, c.counted_qty)
           THEN 1 ELSE 0
         END AS can_recount
-      FROM Audited a
-      LEFT JOIN Sap s ON s.material = a.material
-        AND NOT EXISTS (
-          SELECT 1
-          FROM Tickets other
-          WHERE other.material = a.material AND other.area <> @psa
-        )
-      ORDER BY a.material
+      FROM Counted c
+      LEFT JOIN Stock s ON s.material = c.material
+      LEFT JOIN Requested r ON r.material = c.material
+      ORDER BY c.material
     `);
 
   return result.recordset;
 }
 
 app.get("/api/finance/reconciliation", requireFinance, async (req, res) => {
-  const sloc = clean(req.query.sloc);
-  const psa = clean(req.query.psa);
-  const rawUploadId = clean(req.query.uploadId);
-  const uploadId = rawUploadId === "" ? null : Number(rawUploadId);
-
-  if (!LOCATIONS.includes(sloc) || !psa || psa.length > 256) {
-    return res.status(400).json({
-      message: "Select a valid Production Supply Area."
-    });
-  }
-
-  if (
-    uploadId !== null &&
-    (!Number.isSafeInteger(uploadId) || uploadId < 1 || uploadId > 2147483647)
-  ) {
-    return res.status(400).json({ message: "Select a valid SAP upload." });
-  }
-
   try {
-    if (uploadId !== null) await ensureFinanceTables();
-
     const pool = await getSqlPool();
-    const materials = await readFinanceReconciliation(pool, sloc, uploadId, psa);
-
+    const materials = await readFinanceReconciliation(pool);
     res.json(materials);
   } catch (error) {
     console.error("Finance reconciliation failed:", error.message);
@@ -3824,35 +3718,19 @@ app.get("/api/finance/reconciliation", requireFinance, async (req, res) => {
 });
 
 app.post("/api/finance/reconciliation/recount", requireFinance, async (req, res) => {
-  const sloc = clean(req.body?.sloc);
-  const psa = clean(req.body?.psa);
-  const uploadId = Number(req.body?.uploadId);
   const material = clean(req.body?.material);
 
-  if (
-    !LOCATIONS.includes(sloc) ||
-    !psa ||
-    psa.length > 256 ||
-    !Number.isSafeInteger(uploadId) ||
-    uploadId < 1 ||
-    uploadId > 2147483647 ||
-    !material ||
-    material.length > 100
-  ) {
+  if (!material || material.length > 100) {
     return res.status(400).json({ message: "Invalid recount request." });
   }
 
   let transaction;
 
   try {
-    await ensureFinanceTables();
-
     transaction = new sql.Transaction(await getSqlPool());
     await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
 
-    const [row] = await readFinanceReconciliation(
-      transaction, sloc, uploadId, psa, material
-    );
+    const [row] = await readFinanceReconciliation(transaction, material);
 
     if (row?.can_recount !== 1) {
       await transaction.rollback();
@@ -3862,23 +3740,16 @@ app.post("/api/finance/reconciliation/recount", requireFinance, async (req, res)
     }
 
     const result = await transaction.request()
-      .input("sloc", sql.NVarChar(16), sloc)
-      .input("psa", sql.NVarChar(256), psa)
       .input("material", sql.NVarChar(100), material)
       .query(`
-        WITH Pips AS (${financePips})
-        UPDATE t
+        UPDATE INV.Tickets
         SET Recount = 1
-        FROM INV.Tickets t
-        JOIN Pips p ON p.PIPNum = t.PIPNum
-        WHERE p.status = 'confirmed'
-          AND p.area = @psa
-          AND LTRIM(RTRIM(t.Material)) = @material
-          AND LOWER(LTRIM(RTRIM(COALESCE(t.Status, ''))))
+        WHERE LTRIM(RTRIM(Material)) = @material
+          AND LOWER(LTRIM(RTRIM(COALESCE(Status, ''))))
               IN ('confirmed', 'rc confirmed')
-          AND LOWER(LTRIM(RTRIM(COALESCE(t.TypeOfAdd, 'cancelled'))))
+          AND LOWER(LTRIM(RTRIM(COALESCE(TypeOfAdd, 'cancelled'))))
               NOT IN ('po', 'cancelled')
-          AND COALESCE(t.Recount, 0) = 0
+          AND COALESCE(Recount, 0) = 0
       `);
 
     await transaction.commit();
@@ -3887,7 +3758,7 @@ app.post("/api/finance/reconciliation/recount", requireFinance, async (req, res)
     void writeLog({
       activity: "finance_recount_requested",
       userName: req.session.user.username,
-      message: `${material} at ${psa} (${sloc}) | SAP upload ${uploadId} | ${tickets} ticket(s)`
+      message: `${material} | global BOM reconciliation | ${tickets} ticket(s)`
     });
 
     res.json({ tickets });

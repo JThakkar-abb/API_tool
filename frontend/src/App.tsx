@@ -692,15 +692,7 @@ function ManagerOverview({
   );
 }
 
-function FinanceReconciliation({
-  uploads,
-  cards,
-}: {
-  uploads: FinanceUpload[];
-  cards: OverviewCard[];
-}) {
-  const [selectedPsa, setSelectedPsa] = useState("");
-  const [uploadChoice, setUploadChoice] = useState("");
+function FinanceReconciliation() {
   const [rows, setRows] = useState<FinanceMaterial[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyMaterial, setBusyMaterial] = useState("");
@@ -708,48 +700,15 @@ function FinanceReconciliation({
   const [message, setMessage] = useState("");
   const [refresh, setRefresh] = useState(0);
 
-  const psaOptions = new Map<string, OverviewCard>();
-
-  for (const card of cards) {
-    if (!card.area || !card.sloc) continue;
-
-    const key = JSON.stringify([card.area, card.sloc]);
-    if (!psaOptions.has(key) || card.submitted_at) {
-      psaOptions.set(key, card);
-    }
-  }
-
-  const psaEntries = [...psaOptions.entries()];
-  const defaultPsa =
-    psaEntries.find(([, card]) => card.submitted_at)?.[0] ??
-    psaEntries[0]?.[0] ??
-    "";
-
-  const psaKey = psaOptions.has(selectedPsa) ? selectedPsa : defaultPsa;
-  const selectedCard = psaOptions.get(psaKey);
-  const psa = selectedCard?.area ?? "";
-  const sloc = selectedCard?.sloc ?? "";
-
-  const uploadId = uploads.some(upload => String(upload.id) === uploadChoice)
-    ? uploadChoice
-    : String(uploads[0]?.id ?? "");
-
   useEffect(() => {
     setRows([]);
     setError("");
 
-    if (!psa || !sloc) {
-      setLoading(false);
-      return;
-    }
-
     const controller = new AbortController();
-    const params = new URLSearchParams({ psa, sloc });
-    if (uploadId) params.set("uploadId", uploadId);
 
     setLoading(true);
 
-    api(`/finance/reconciliation?${params.toString()}`, {
+    api("/finance/reconciliation", {
       signal: controller.signal,
     })
       .then((data: FinanceMaterial[]) => {
@@ -763,10 +722,10 @@ function FinanceReconciliation({
       });
 
     return () => controller.abort();
-  }, [psa, sloc, uploadId, refresh]);
+  }, [refresh]);
 
   async function requestRecount(material: string) {
-    if (!psa || !sloc || !uploadId || loading || busyMaterial) return;
+    if (loading || busyMaterial) return;
 
     setBusyMaterial(material);
     setError("");
@@ -779,9 +738,6 @@ function FinanceReconciliation({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            psa,
-            sloc,
-            uploadId: Number(uploadId),
             material,
           }),
         }
@@ -861,59 +817,15 @@ function FinanceReconciliation({
       </div>
 
       <div className="finance-sap-form">
-        <div className="finance-sap-field">
-          <label htmlFor="financeReconciliationPsa">
-            Production Supply Area
-          </label>
-          <select
-            id="financeReconciliationPsa"
-            value={psaKey}
-            disabled={!psaEntries.length || !!busyMaterial}
-            onChange={event => {
-              setMessage("");
-              setSelectedPsa(event.target.value);
-            }}
-          >
-            {!psaEntries.length && <option value="">No PSAs available</option>}
-
-            {psaEntries.map(([key, card]) => (
-              <option key={key} value={key}>
-                {card.area} ({card.sloc})
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="finance-sap-field">
-          <label htmlFor="financeReconciliationUpload">SAP Upload</label>
-          <select
-            id="financeReconciliationUpload"
-            value={uploads.some(upload => String(upload.id) === uploadChoice)
-              ? uploadChoice
-              : ""}
-            disabled={!uploads.length || !!busyMaterial}
-            onChange={event => {
-              setMessage("");
-              setUploadChoice(event.target.value);
-            }}
-          >
-            <option value="">
-              {uploads.length ? "Latest upload" : "No SAP uploads yet"}
-            </option>
-
-            {uploads.map(upload => (
-              <option key={upload.id} value={upload.id}>
-                #{upload.id} · {upload.snapshot_date?.slice(0, 10) ?? upload.filename}
-              </option>
-            ))}
-          </select>
-        </div>
+        <p className="muted">
+          All active materials in INV.BOM_Complex_Catalog
+        </p>
       </div>
 
       <button
         type="button"
         className="secondary"
-        disabled={!psa || loading || !!busyMaterial}
+        disabled={loading || !!busyMaterial}
         onClick={() => {
           setMessage("");
           setRefresh(current => current + 1);
@@ -953,7 +865,6 @@ function FinanceReconciliation({
                     type="button"
                     className="secondary"
                     disabled={
-                      !uploadId ||
                       row.can_recount !== 1 ||
                       loading ||
                       !!busyMaterial
@@ -977,9 +888,7 @@ function FinanceReconciliation({
                     ? "Loading submitted materials..."
                     : error
                       ? "Unable to load submitted materials."
-                      : !psa
-                        ? "No Production Supply Areas available."
-                        : "No submitted PIP materials for this PSA."}
+                      : "No counted materials found."}
                 </td>
               </tr>
             )}
@@ -988,8 +897,9 @@ function FinanceReconciliation({
       </div>
 
       <p className="muted">
-        Counting totals reflect submitted PIPs in the selected PSA.
-        SAP comparison values appear when a matching upload is available.
+        Counting totals come from INV.BOM_Complex_Catalog.
+        SAP quantity is unrestricted stock from INV.PartUniverse;
+        SAP cost is unrestricted stock multiplied by PartUniverse COST.
       </p>
     </>
   );
@@ -1288,10 +1198,7 @@ function FinanceMonitoring({
 
       {/* MATERIAL RECONCILIATION */}
       <section id="finance-material-reconciliation" className="panel">
-        <FinanceReconciliation
-          uploads={sapUploads}
-          cards={overview?.cards ?? []}
-        />
+        <FinanceReconciliation />
       </section>
     </div>
   );
