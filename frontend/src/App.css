@@ -66,6 +66,11 @@
   margin-top: 25px;
 }
 
+.login-windows-button {
+  width: 100%;
+  margin-top: 10px;
+}
+
 .login-box small {
   display: block;
   margin-top: 20px;
@@ -1104,6 +1109,86 @@
   background: #16854b;
   border-radius: 30px;
   transition: width 0.25s ease;
+}
+
+/* =========================================
+   PSA COMPLETION HISTOGRAM
+========================================= */
+
+.psa-histogram {
+  display: flex;
+  align-items: flex-end;
+  gap: 20px;
+  min-height: 260px;
+  overflow-x: auto;
+  padding: 18px 8px 8px;
+  border-bottom: 1px solid #dfe3e8;
+}
+
+.psa-histogram-column {
+  display: grid;
+  grid-template-rows: 24px 180px 42px;
+  flex: 1 1 72px;
+  min-width: 72px;
+  max-width: 150px;
+  text-align: center;
+}
+
+.psa-histogram-value {
+  font-size: 12px;
+  font-weight: 700;
+  color: #404650;
+}
+
+.psa-histogram-bar {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  width: 100%;
+  max-width: 64px;
+  margin: 0 auto;
+  background: #e8eaee;
+  border-radius: 6px 6px 0 0;
+  outline: none;
+}
+
+.psa-histogram-fill {
+  width: 100%;
+  min-height: 0;
+  background: #16854b;
+  border-radius: 6px 6px 0 0;
+  transition: height 0.25s ease;
+}
+
+.psa-histogram-tooltip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  z-index: 5;
+  display: none;
+  width: max-content;
+  max-width: 220px;
+  padding: 7px 9px;
+  transform: translateX(-50%);
+  background: #252525;
+  color: white;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: normal;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+
+.psa-histogram-bar:hover .psa-histogram-tooltip,
+.psa-histogram-bar:focus .psa-histogram-tooltip {
+  display: block;
+}
+
+.psa-histogram-label {
+  padding-top: 10px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: #667085;
 }
 
 /* =========================================

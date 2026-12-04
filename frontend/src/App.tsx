@@ -143,7 +143,7 @@ async function api(
   endpoint: string,
   options: RequestInit = {}
 ) {
-  const response = await fetch(`/api${endpoint}`, {
+  const response = await fetch(`http://localhost:3001/api${endpoint}`, {
     credentials: "include",
     ...options
   });
@@ -235,7 +235,6 @@ function PipCardSheet({
   pageNumber: number;
   totalPages: number;
 }) {
-  const isBlank = card.kind === "blank";
   const isSubmitted = !!card.submitted_at;
   const isRecountPending =
     String(card.status || "").trim().toLowerCase() === "rc pending";
@@ -324,9 +323,8 @@ function PipCardSheet({
         <tbody>
           {rows.map((line, index) => {
               const voidRow =
-                (isBlank &&
-                isSubmitted &&
-                line?.is_void === 1) || line?.material === "VOID";
+                line?.is_void === 1 ||
+                line?.material?.toUpperCase() === "VOID";
 
               if (voidRow) {
                 return (
@@ -504,6 +502,52 @@ function ManagerOverview({
           </strong>
         </div>
       </div>
+
+      {/* <section className="panel"> */}
+        {/* <h3>Completion by Production Supply Area</h3> */}
+
+        {/* {byPsa.length ? (
+          <div className="psa-histogram">
+            {byPsa.map(row => {
+              const percent = row.generated
+                ? (row.submitted / row.generated) * 100
+                : 0;
+              const tooltip =
+                `${row.submitted} completed PIP / ` +
+                `${row.generated} total PIP`;
+
+              return (
+                <div className="psa-histogram-column" key={row.area}>
+                  <div className="psa-histogram-value">
+                    {percent.toFixed(0)}%
+                  </div>
+
+                  <div
+                    className="psa-histogram-bar"
+                    tabIndex={0}
+                    role="img"
+                    aria-label={`${row.area}: ${tooltip}`}
+                  >
+                    <div
+                      className="psa-histogram-fill"
+                      style={{ height: `${percent}%` }}
+                    />
+                    <span className="psa-histogram-tooltip">
+                      {tooltip}
+                    </span>
+                  </div>
+
+                  <div className="psa-histogram-label">
+                    {row.area}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="muted">No PIP cards generated yet.</p>
+        )} */}
+      {/* </section> */}
 
       <section className="panel">
         <h3>Overall Audit Progress</h3>
@@ -1788,6 +1832,26 @@ function App() {
     }
   }
 
+  async function windowsLogin() {
+    setBusy(true);
+    setError("");
+    setMessage("");
+
+    try {
+      const result = await api("/windows-login", {
+        method: "POST"
+      }) as User;
+
+      setUser(result);
+    } catch (err) {
+      setError(
+        (err as Error).message
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   // ===================================================
   // LOGOUT
   // ===================================================
@@ -2135,7 +2199,11 @@ function App() {
     setrecountCard(card);
     setrecountTicketNumbers(
       card.lines
-        .filter(line => Number(line.recount) === 1)
+        .filter(line =>
+          Number(line.recount) === 1 &&
+          Number(line.is_void) !== 1 &&
+          String(line.material || "").trim().toUpperCase() !== "VOID"
+        )
         .map(line => line.id)
     );
   }
@@ -2351,18 +2419,25 @@ function App() {
 
     const submitted = selectedCard.lines.map(line => {
       const entry = entries[line.id];
+      const isVoid =
+        Number(line.is_void) === 1 ||
+        String(line.material || "").trim().toUpperCase() === "VOID";
       return {
         id: line.id,
         material: entry.material,
         description: entry.description,
         bin: entry.bin,
-        qty: entry.qty.trim() === "" ? null : Number(entry.qty)
+        qty: isVoid
+          ? null
+          : entry.qty.trim() === "" ? null : Number(entry.qty)
       };
     });
 
     const recountRows = selectedCard.lines.filter(line =>
       Number(line.recount) === 1 &&
-      String(line.status || "").trim().toLowerCase() === "rc pending"
+      String(line.status || "").trim().toLowerCase() === "rc pending" &&
+      Number(line.is_void) !== 1 &&
+      String(line.material || "").trim().toUpperCase() !== "VOID"
     );
     const recountIds = new Set(recountRows.map(line => line.id));
 
@@ -2375,6 +2450,11 @@ function App() {
 
       const invalid = submitted.some(item => {
         if (!recountIds.has(item.id)) return false;
+        const line = selectedCard.lines.find(row => row.id === item.id);
+        if (
+          Number(line?.is_void) === 1 ||
+          String(line?.material || "").trim().toUpperCase() === "VOID"
+        ) return false;
         return item.qty === null || !Number.isSafeInteger(item.qty) || item.qty < 0;
       });
 
@@ -2402,6 +2482,13 @@ function App() {
       }
     } else {
       const invalid = submitted.some(item => {
+        const line = selectedCard.lines.find(row => row.id === item.id);
+        const unusedVoidRow =
+          Number(line?.is_void) === 1 ||
+          String(line?.material || "").toUpperCase() === "VOID";
+
+        if (unusedVoidRow) return false;
+
         const emptyBlankRow = selectedCard.kind === "blank" &&
           !item.material.trim() &&
           !item.description.trim() &&
@@ -2419,15 +2506,21 @@ function App() {
       }
     }
 
-    const isBlankCardSubmission =
-      !selectedCard.is_recount && selectedCard.kind === "blank";
-
-    const voided = isBlankCardSubmission ? 9 : 0;
+    const voided = selectedCard.is_recount
+      ? 0
+      : selectedCard.lines.filter(line =>
+          Number(line.is_void) === 1 ||
+          String(line.material || "").toUpperCase() === "VOID"
+        ).length;
     const counted = selectedCard.is_recount
       ? recountRows.length
-      : isBlankCardSubmission
-        ? 1
-        : submitted.length;
+      : submitted.filter(item => {
+          const line = selectedCard.lines.find(row => row.id === item.id);
+          const isVoid =
+            Number(line?.is_void) === 1 ||
+            String(line?.material || "").toUpperCase() === "VOID";
+          return !isVoid;
+        }).length;
 
     if (!counted) {
       setError("Enter at least one material.");
@@ -2556,6 +2649,15 @@ function App() {
                   disabled={busy}
                 >
                   {busy ? "Signing in..." : "Sign In"}
+                </button>
+
+                <button
+                  type="button"
+                  className="secondary login-windows-button"
+                  disabled={busy}
+                  onClick={() => void windowsLogin()}
+                >
+                  Sign in with Windows
                 </button>
 
                 <small>
@@ -3223,6 +3325,11 @@ function App() {
 
                         {recountCard.lines.map(line => {
                           const checked = recountTicketNumbers.includes(line.id);
+                          const isVoid =
+                            Number(line.is_void) === 1 ||
+                            String(line.material || "").trim().toUpperCase() === "VOID";
+
+                          if (isVoid) return null;
 
                           return (
                             <label
@@ -3541,7 +3648,7 @@ function App() {
 
                               <td>
                                 {!canEditQty ? (
-                                  <span>{entry.qty || "0"}</span>
+                                  <span>{Number(line.is_void) === 1 || String(line.material || "").toUpperCase() === "VOID" ? "—" : (entry.qty || "0")}</span>
                                 ) : (
                                   <input
                                     type="number"
