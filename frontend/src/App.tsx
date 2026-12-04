@@ -131,7 +131,7 @@ type FinanceMaterial = {
   can_recount: number;
 };
 
-type ManagerTab = "overview" | "cards" | "finance";
+type ManagerTab = "overview" | "cards" | "users" | "finance";
 
 const STORAGE_LOCATIONS = ["1000", "2000", "3000"];
 
@@ -189,6 +189,153 @@ function formatFilename(filename: string) {
   } catch {
     return filename;
   }
+}
+
+function UserPasswordManager() {
+  type SqlUser = {
+    FullName?: string;
+    Alias?: string;
+    Level?: string;
+  };
+
+  const [users, setUsers] = useState<SqlUser[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    void api("/sql/users")
+      .then((rows) => setUsers(rows as SqlUser[]))
+      .catch((err) => setError((err as Error).message))
+      .finally(() => setLoading(false));
+  }, []);
+
+  function toggleAlias(alias: string) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(alias)) {
+        next.delete(alias);
+      } else {
+        next.add(alias);
+      }
+      return next;
+    });
+  }
+
+  async function downloadPasswords() {
+    if (!selected.size) {
+      setError("Select at least one user");
+      return;
+    }
+
+    setGenerating(true);
+    setError("");
+
+    try {
+      const response = await fetch(
+        "http://localhost:3001/api/sql/users/passwords/download",
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ aliases: [...selected] })
+        }
+      );
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || "Unable to generate passwords");
+      }
+
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const match = disposition.match(/filename="([^"]+)"/);
+      const filename = match?.[1] || "generated-passwords.xlsx";
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="page-heading">
+        <h1>User Passwords</h1>
+        <p>Generate and download passwords for selected users.</p>
+      </div>
+
+      <section className="panel">
+        {loading ? (
+          <p>Loading users...</p>
+        ) : (
+          <>
+            {error && <p className="error">{error}</p>}
+            <div className="button-row">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setSelected(new Set(users
+                  .map((user) => String(user.Alias || "").trim())
+                  .filter(Boolean)))}
+              >
+                Select All
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={generating || selected.size === 0}
+                onClick={() => void downloadPasswords()}
+              >
+                {generating ? "Generating..." : "Generate and Download"}
+              </button>
+            </div>
+
+            <div className="table-scroll">
+              <table className="overview-table">
+                <thead>
+                  <tr>
+                    <th>Select</th>
+                    <th>Name</th>
+                    <th>Username</th>
+                    <th>Level</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {users.map((user) => {
+                    const alias = String(user.Alias || "").trim();
+                    return (
+                      <tr key={alias}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={selected.has(alias)}
+                            onChange={() => toggleAlias(alias)}
+                          />
+                        </td>
+                        <td>{user.FullName || ""}</td>
+                        <td>{alias}</td>
+                        <td>{user.Level || ""}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </section>
+    </>
+  );
 }
 
 // =====================================================
@@ -1429,6 +1576,9 @@ function App() {
   const isManager =
     user?.role === "manager";
 
+  const isManagerUsername =
+    user?.username?.trim().toLowerCase() === "manager";
+
   const selectedArea = productionAreas.find(
     area =>
       String(area.id) === selectedAreaId
@@ -1441,16 +1591,8 @@ function App() {
   useEffect(() => {
     api("/me")
       .then(setUser)
-      .catch(async () => {
-        try {
-          const authenticatedUser = await api("/windows-login", {
-            method: "POST"
-          });
-
-          setUser(authenticatedUser);
-        } catch {
-          setUser(null);
-        }
+      .catch(() => {
+        setUser(null);
       })
       .finally(() => setChecking(false));
   }, []);
@@ -1823,26 +1965,6 @@ function App() {
 
       setUser(result);
       setPassword("");
-    } catch (err) {
-      setError(
-        (err as Error).message
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function windowsLogin() {
-    setBusy(true);
-    setError("");
-    setMessage("");
-
-    try {
-      const result = await api("/windows-login", {
-        method: "POST"
-      }) as User;
-
-      setUser(result);
     } catch (err) {
       setError(
         (err as Error).message
@@ -2651,15 +2773,6 @@ function App() {
                   {busy ? "Signing in..." : "Sign In"}
                 </button>
 
-                <button
-                  type="button"
-                  className="secondary login-windows-button"
-                  disabled={busy}
-                  onClick={() => void windowsLogin()}
-                >
-                  Sign in with Windows
-                </button>
-
                 <small>
                   Authorized warehouse personnel only
                 </small>
@@ -2786,6 +2899,20 @@ function App() {
               >
                 PIP Card Management
               </button>
+
+              {isManagerUsername && <button
+                type="button"
+                className={
+                  managerTab === "users"
+                    ? "sidebar-active sidebar-tab"
+                    : "sidebar-tab"
+                }
+                onClick={() =>
+                  openManagerTab("users")
+                }
+              >
+                User Passwords
+              </button>}
 
               <button
                 type="button"
@@ -3427,6 +3554,16 @@ function App() {
                   </section>
                 )}
               </>
+            )}
+
+          {/* =====================================
+              USER PASSWORD MANAGEMENT
+          ===================================== */}
+
+          {isManager &&
+            isManagerUsername &&
+            managerTab === "users" && (
+              <UserPasswordManager />
             )}
 
           {/* =====================================

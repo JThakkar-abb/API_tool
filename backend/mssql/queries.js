@@ -101,7 +101,12 @@ class Queries {
   }
 
   async fetchUsers() {
-    return this.runQuery("SELECT * FROM INV.Users ORDER BY FullName");
+    return this.runQuery(`
+      SELECT Alias, FullName, Level
+      FROM INV.Users
+      WHERE NULLIF(LTRIM(RTRIM(Alias)), '') IS NOT NULL
+      ORDER BY FullName, Alias
+    `);
   }
 
   async fetchTable(schema = "INV", table, options = {}) {

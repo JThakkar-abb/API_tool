@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
+const crypto = require("node:crypto");
 const ExcelJS = require("exceljs");
 const sql = require("mssql");
 const path = require("node:path");
@@ -22,7 +23,13 @@ const app = express();
 app.use(cors({
   origin: IS_PRODUCTION
     ? false
-    : `http://localhost:5173`,
+    : (origin, callback) => {
+        const allowedOrigins = [
+          "http://localhost:5173",
+          "http://localhost:5174"
+        ];
+        callback(null, !origin || allowedOrigins.includes(origin));
+      },
   credentials: true
 }));
 
@@ -40,6 +47,19 @@ if (missingEnvironment.length) {
     `Missing required backend environment variables: ${missingEnvironment.join(", ")}`
   );
 }
+
+const localUsers = [
+  {
+    username: "manager",
+    role: "manager",
+    hash: bcrypt.hashSync(process.env.MANAGER_PASSWORD, 10)
+  },
+  {
+    username: "auditor",
+    role: "auditor",
+    hash: bcrypt.hashSync(process.env.AUDITOR_PASSWORD, 10)
+  }
+];
 
 const generatedBatches = new Map();
 let nextCardId = 1;
@@ -300,48 +320,6 @@ app.use(session({
   }
 }));
 
-const localUsers = [
-  {
-    username: "manager",
-    role: "manager",
-    hash: bcrypt.hashSync(
-      process.env.MANAGER_PASSWORD,
-      10
-    )
-  },
-  {
-    username: "auditor",
-    role: "auditor",
-    hash: bcrypt.hashSync(
-      process.env.AUDITOR_PASSWORD,
-      10
-    )
-  }
-];
-function getIisWindowsIdentity(req) {
-  if (!IS_PRODUCTION && !process.env.IIS_IDENTITY_SOURCE) {
-    return "";
-  }
-
-  const identity =
-    req.headers["x-iis-windows-user"] ||
-    req.headers["http-x-iis-windows-user"] ||
-    req.headers["http-auth-user"] ||
-    req.headers["http-logon-user"] ||
-    req.headers["x-iisnode-auth_user"] ||
-    req.headers["x-iisnode-logon_user"] ||
-    req.headers["x-iisnode-remote_user"] ||
-    req.headers["remote-user"];
-
-  if (typeof identity !== "string") return "";
-
-  return identity
-    .replace(/^.*\\/, "")
-    .replace(/^.+@[^@]+$/, value => value.split("@")[0])
-    .trim()
-    .toLowerCase();
-}
-
 function mapAuthorizedLevel(level) {
   const normalized = String(level || "").trim().toLowerCase();
 
@@ -356,12 +334,17 @@ function mapAuthorizedLevel(level) {
   return null;
 }
 
-async function findWindowsUser(username) {
+async function findPasswordUser(username) {
+  const normalizedUsername =
+    typeof username === "string" ? username.trim().toLowerCase() : "";
+
+  if (!normalizedUsername) return null;
+
   const pool = await getSqlPool();
   const result = await pool.request()
-    .input("alias", sql.NVarChar(128), username)
+    .input("alias", sql.NVarChar(128), normalizedUsername)
     .query(`
-      SELECT TOP 1 Alias, Level
+      SELECT TOP 1 Alias, FullName, Level, hashedPassword
       FROM Engineering.INV.Users
       WHERE LOWER(LTRIM(RTRIM(Alias))) = @alias
     `);
@@ -374,7 +357,9 @@ async function findWindowsUser(username) {
 
   return {
     username: String(row.Alias).trim(),
-    role
+    fullName: row.FullName ? String(row.FullName).trim() : "",
+    role,
+    hash: row.hashedPassword ? String(row.hashedPassword) : ""
   };
 }
 
@@ -423,6 +408,18 @@ function requireManager(req, res, next) {
   if (req.session.user?.role !== "manager") {
     return res.status(403).json({
       message: "Manager access required"
+    });
+  }
+  next();
+}
+
+function requireManagerUsername(req, res, next) {
+  if (
+    req.session.user?.role !== "manager" ||
+    String(req.session.user?.username || "").trim().toLowerCase() !== "manager"
+  ) {
+    return res.status(403).json({
+      message: "The manager username is required"
     });
   }
   next();
@@ -688,14 +685,24 @@ async function getSqlLines(code) {
   return (result.recordset || []).map((line, index) => {
     const locationType = clean(line.location_type).toLowerCase();
     const locationValue = clean(line.location_value);
+    const material = clean(line.material);
+    const status = clean(line.status ?? line.Status).toLowerCase();
+    const isVoid =
+      status === "voided" ||
+      status === "void" ||
+      status === "cancelled" ||
+      status === "canceled" ||
+      material.toUpperCase() === "VOID";
 
     return {
       ...line,
       line_no: index + 1,
       id: Number(line.id),
+      material: isVoid ? "VOID" : material,
+      description: isVoid ? "" : (isBlank ? "" : line.description || ""),
       status: line.status ?? line.Status ?? null,
       recount: Number(line.recount ?? line.Recount ?? 0),
-      description: isBlank ? "" : line.description || "",
+      is_void: isVoid ? 1 : 0,
       bin: isBlank
         ? ""
         : locationValue || formatBinWithStation(line.bin, line.station),
@@ -776,9 +783,38 @@ function toSqlPipNum(cardCode) {
   return value;
 }
 
-async function insertBomComplexCatalogRows({ cardCode, userName, lines = [], cardIndex = 0, poOrder = "", poLines = [] }) {
+async function insertBomComplexCatalogRows({ cardCode, userName, lines = [], cardIndex = 0, poOrder = "", poLines = [], ticketNumbers = [] }) {
   const pool = await getSqlPool();
   const sqlPipNum = toSqlPipNum(cardCode);
+  const voidTicketNumbers = [];
+
+  for (const line of (Array.isArray(lines) ? lines : [])) {
+    const index = (Array.isArray(lines) ? lines : []).indexOf(line);
+    const material = clean(line.material || line.Material || "");
+    if (!material || material.toUpperCase() === "VOID" || Number(line.is_void || line.isVoid) === 1) {
+      const ticketNumber =
+        Number(ticketNumbers[index] ?? 0) ||
+        Number(line.line_no ?? line.lineNo ?? line.TicketNumber ?? 0);
+
+      if (ticketNumber > 0) {
+        voidTicketNumbers.push(ticketNumber);
+      }
+    }
+  }
+
+  for (const ticketNumber of [...new Set(voidTicketNumbers)]) {
+    await pool.request()
+      .input("piCard", sql.NVarChar, sqlPipNum)
+      .input("ticketNumber", sql.Int, ticketNumber)
+      .query(`
+        UPDATE INV.BOM_Complex_Catalog
+        SET Status = 'Voided',
+            PI_Card_Qty = 0,
+            MaterialCost = 0
+        WHERE PI_Card = @piCard
+          AND TicketNumber = @ticketNumber
+      `);
+  }
 
   const ticketRows = (await pool.request()
     .input("pipNum", sql.NVarChar, sqlPipNum)
@@ -830,7 +866,10 @@ async function insertBomComplexCatalogRows({ cardCode, userName, lines = [], car
     }
   } else {
     for (const [index, line] of (Array.isArray(lines) ? lines : []).entries()) {
-      const material = clean(line.material || line.Material || "");
+      let material = clean(line.material || line.Material || "");
+      if (material.toUpperCase() === "VOID") {
+        material = "";
+      }
       const rawQty = line.physical_qty ?? line.qty;
       const hasQty = rawQty !== null && rawQty !== undefined && rawQty !== "";
       const qty = hasQty ? Number(rawQty) : NaN;
@@ -1097,13 +1136,20 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
   }
 
   for (const [index, line] of lines.entries()) {
-    const material = clean(line.material || line.Material || "");
+    let material = clean(line.material || line.Material || "");
+    if (material.toUpperCase() === "VOID") {
+      material = "";
+    }
     const fallbackTicketNumber = resolveTicketNumber({ cardIndex, lineNo: line.line_no ?? line.lineNo ?? 0 });
     const actualTicketNumber = ticketNumbers[index] || currentTicketNumbers[index] || fallbackTicketNumber;
     const ticketNumber = Number(actualTicketNumber) || 0;
-    const lineIsVoid = !!(line.is_void || line.isVoid);
+    const explicitVoid = !!(line.is_void || line.isVoid);
+    const lineIsVoid =
+      explicitVoid ||
+      (pipStatusValue === "confirmed" && !material);
+    const ticketMaterial = lineIsVoid ? "VOID" : material;
     const ticketStatus = lineIsVoid ? "voided" : (pipStatusValue === "confirmed" ? "confirmed" : "pending");
-    const typeOfAdd = poOrder && index === 0 && !lineIsVoid ? "PO" : determineTicketType(material, lineIsVoid);
+    const typeOfAdd = poOrder && index === 0 && !lineIsVoid ? "PO" : determineTicketType(ticketMaterial || "", lineIsVoid);
 
     if (!material && ticketNumber === 0) continue;
 
@@ -1119,7 +1165,7 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
         .input("typeOfAdd", sql.NVarChar, typeOfAdd)
         .input("lastUpdate", sql.DateTime, new Date())
         .input("ticketNumber", sql.Int, ticketNumber || 0)
-        .input("material", sql.NVarChar, material)
+        .input("material", sql.NVarChar, ticketMaterial)
         .input("locationType", sql.NVarChar(16), clean(line.location_type) || null)
         .input("locationValue", sql.NVarChar(128), clean(line.bin) || null)
         .query(`
@@ -1138,7 +1184,7 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
         activity: "ticket_row_updated",
         userName,
         pip: sqlPipNum,
-        message: `Tickets row updated | card ${sqlPipNum} | ticket ${ticketNumber} | material ${material} | status ${ticketStatus}`
+        message: `Tickets row updated | card ${sqlPipNum} | ticket ${ticketNumber} | material ${ticketMaterial} | status ${ticketStatus}`
       });
     } else {
       await pool.request()
@@ -1147,7 +1193,7 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
         .input("typeOfAdd", sql.NVarChar, typeOfAdd)
         .input("lastUpdate", sql.DateTime, new Date())
         .input("ticketNumber", sql.Int, ticketNumber || 0)
-        .input("material", sql.NVarChar, material)
+        .input("material", sql.NVarChar, ticketMaterial)
         .input("locationType", sql.NVarChar(16), clean(line.location_type) || null)
         .input("locationValue", sql.NVarChar(128), clean(line.bin) || null)
         .query(`
@@ -1177,7 +1223,7 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
         activity: "ticket_row_inserted",
         userName,
         pip: sqlPipNum,
-        message: `Tickets row inserted | card ${sqlPipNum} | ticket ${ticketNumber} | material ${material} | status ${ticketStatus}`
+        message: `Tickets row inserted | card ${sqlPipNum} | ticket ${ticketNumber} | material ${ticketMaterial} | status ${ticketStatus}`
       });
     }
   }
@@ -1188,7 +1234,8 @@ async function syncCardToInventoryTables({ cardCode, areaName, subArea, userName
     lines,
     cardIndex,
     poOrder,
-    poLines
+    poLines,
+    ticketNumbers
   });
 }
 
@@ -1367,20 +1414,41 @@ function createCardsFromMaterials({ batchId, sloc, areaId, materials, leaders })
         pageNumber
       });
 
-      const lines = locationMaterials.slice(offset, offset + 10).map((material, index) => ({
-        line_no: index + 1,
-        material: material.material,
-        description: material.description,
-        bin: material.bin,
-        location_type: material.location_type,
-        plant: material.plant,
-        stock_category: material.stock_category,
-        batch: material.batch,
-        uom: material.uom,
-        sap_qty: material.sap_qty,
-        physical_qty: null,
-        is_void: material.material.length === 0 ? 1 : 0
-      }));
+      const pageMaterials = locationMaterials.slice(offset, offset + 10);
+      const lines = Array.from({ length: 10 }, (_, index) => {
+        const material = pageMaterials[index];
+        if (!material) {
+          return {
+            line_no: index + 1,
+            material: "",
+            description: "",
+            bin: "",
+            location_type: "",
+            plant: "",
+            stock_category: "",
+            batch: "",
+            uom: "",
+            sap_qty: null,
+            physical_qty: null,
+            is_void: 1
+          };
+        }
+
+        return {
+          line_no: index + 1,
+          material: material.material,
+          description: material.description,
+          bin: material.bin,
+          location_type: material.location_type,
+          plant: material.plant,
+          stock_category: material.stock_category,
+          batch: material.batch,
+          uom: material.uom,
+          sap_qty: material.sap_qty,
+          physical_qty: null,
+          is_void: clean(material.material).toUpperCase() === "VOID" ? 1 : 0
+        };
+      });
 
       cards.push({ code, kind: "filled", lines });
     }
@@ -1394,72 +1462,59 @@ function createCardsFromMaterials({ batchId, sloc, areaId, materials, leaders })
   };
 }
 
-app.post("/api/windows-login", async (req, res) => {
-  const windowsUsername = getIisWindowsIdentity(req);
-  if (!windowsUsername) {
-    return res.status(401).json({
-      message: "Windows authentication is unavailable"
-    });
-  }
-
-  let user = null;
-  try {
-    user = await findWindowsUser(windowsUsername);
-  } catch (error) {
-    console.error("Windows user lookup failed:", error.message);
-    return res.status(503).json({
-      message: "Unable to verify the Windows user"
-    });
-  }
-
-  if (!user) {
-    writeLog({
-      activity: "login_failed",
-      userName: windowsUsername,
-      message: "Windows account missing or role not authorized"
-    });
-
-    return res.status(401).json({
-      message: "Your Windows account is not authorized"
-    });
-  }
-
-  req.session.regenerate(error => {
-    if (error) {
-      writeLog({
-        activity: "login_error",
-        userName: user.username,
-        message: "Session regeneration failed during Windows login"
-      });
-      return res.status(500).json({ message: "Login failed" });
-    }
-
-    req.session.user = {
-      username: user.username,
-      role: user.role
-    };
-
-    writeLog({
-      activity: "login",
-      userName: user.username,
-      message: "User signed in with Windows authentication"
-    });
-
-    res.json(req.session.user);
-  });
-});
-
 app.post("/api/login", async (req, res) => {
   const { username, password } = req.body || {};
-  const user = localUsers.find(
-    item => item.username === username
-  );
+  let user = null;
 
-  if (
-    !user ||
-    typeof password !== "string" ||
-    !bcrypt.compareSync(password, user.hash)
-  ) {
+  if (typeof username === "string" && typeof password === "string") {
+    try {
+      user = await findPasswordUser(username);
+    } catch (error) {
+      console.error("Password user lookup failed:", error.message);
+      user = null;
+    }
+
+    if (!user?.hash) {
+      const normalizedUsername = username.trim().toLowerCase();
+      const localUser = localUsers.find(
+        item => item.username === normalizedUsername
+      );
+
+      if (localUser) {
+        user = {
+          username: localUser.username,
+          role: localUser.role,
+          hash: localUser.hash
+        };
+      }
+    }
+  }
+
+  let passwordMatches = false;
+  if (user?.hash) {
+    passwordMatches = bcrypt.compareSync(password, user.hash);
+  }
+
+  if (!passwordMatches) {
+    const normalizedUsername =
+      typeof username === "string" ? username.trim().toLowerCase() : "";
+    const localUser = localUsers.find(
+      item => item.username === normalizedUsername
+    );
+
+    if (localUser) {
+      passwordMatches = bcrypt.compareSync(password, localUser.hash);
+      if (passwordMatches) {
+        user = {
+          username: localUser.username,
+          role: localUser.role,
+          hash: localUser.hash
+        };
+      }
+    }
+  }
+
+  if (!passwordMatches || !user) {
     writeLog({
       activity: "login_failed",
       userName: typeof username === "string" ? username : "unknown",
@@ -1663,13 +1718,113 @@ app.get("/api/po/:orderNum", requireLogin, async (req, res) => {
   }
 });
 
-app.get("/api/sql/users", requireManager, async (req, res) => {
+app.get("/api/sql/users", requireManagerUsername, async (req, res) => {
   try {
     const rowSet = await sqlQueries.fetchUsers();
     res.json(rowSet);
   } catch (error) {
     console.error("SQL users query failed:", error.message);
     res.status(503).json({ message: "Unable to load users from SQL Server" });
+  }
+});
+
+app.post("/api/sql/users/passwords/download", requireManagerUsername, async (req, res) => {
+  const aliases = Array.isArray(req.body?.aliases)
+    ? [...new Set(req.body.aliases
+        .filter(alias => typeof alias === "string")
+        .map(alias => alias.trim())
+        .filter(Boolean))]
+    : [];
+
+  if (!aliases.length) {
+    return res.status(400).json({
+      message: "Select at least one user"
+    });
+  }
+
+  if (aliases.length > 1000) {
+    return res.status(400).json({
+      message: "A maximum of 1000 users can be generated at once"
+    });
+  }
+
+  try {
+    const pool = await getSqlPool();
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+
+    const generated = [];
+
+    for (const alias of aliases) {
+      const result = await transaction.request()
+        .input("alias", sql.NVarChar(128), alias)
+        .query(`
+          SELECT TOP 1 Alias, FullName, Level
+          FROM Engineering.INV.Users
+          WHERE LOWER(LTRIM(RTRIM(Alias))) = LOWER(LTRIM(RTRIM(@alias)))
+        `);
+
+      const row = result.recordset[0];
+      if (!row) continue;
+
+      const password = crypto.randomBytes(12).toString("base64url");
+      const hashedPassword = bcrypt.hashSync(password, 12);
+
+      await transaction.request()
+        .input("alias", sql.NVarChar(128), String(row.Alias).trim())
+        .input("hashedPassword", sql.NVarChar(sql.MAX), hashedPassword)
+        .query(`
+          UPDATE Engineering.INV.Users
+          SET hashedPassword = @hashedPassword
+          WHERE LOWER(LTRIM(RTRIM(Alias))) = LOWER(LTRIM(RTRIM(@alias)))
+        `);
+
+      generated.push({
+        FullName: row.FullName ? String(row.FullName).trim() : "",
+        Alias: String(row.Alias).trim(),
+        Level: row.Level ? String(row.Level).trim() : "",
+        Password: password
+      });
+    }
+
+    await transaction.commit();
+
+    if (!generated.length) {
+      return res.status(404).json({
+        message: "No matching users found"
+      });
+    }
+
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = "ABB Inventory Audit";
+    const sheet = workbook.addWorksheet("Generated Passwords");
+    sheet.addRow(["Name", "Username", "Level", "Password"]);
+    sheet.columns = [
+      { key: "Name", width: 28 },
+      { key: "Username", width: 24 },
+      { key: "Level", width: 18 },
+      { key: "Password", width: 24 }
+    ];
+    for (const row of generated) {
+      sheet.addRow([row.FullName, row.Alias, row.Level, row.Password]);
+    }
+    sheet.getRow(1).font = { bold: true };
+    sheet.views = [{ state: "frozen", ySplit: 1 }];
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const date = new Date().toISOString().slice(0, 10);
+    res.set({
+      "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "Content-Disposition": `attachment; filename="generated-passwords-${date}.xlsx"`,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    });
+    res.send(Buffer.from(buffer));
+  } catch (error) {
+    console.error("Password generation failed:", error.message);
+    res.status(503).json({
+      message: "Unable to generate user passwords"
+    });
   }
 });
 
@@ -2258,15 +2413,15 @@ app.post(
             id: nextLineId++,
             card_id: 0,
             line_no: lineIndex + 1,
-            material: lineIndex>0 ? 'VOID' : '',
-            description: lineIndex>0 ? 'VOID' : '',
-            bin: lineIndex>0 ? 'VOID' : '',
-            plant: lineIndex>0 ? 'VOID' : '',
-            stock_category: lineIndex>0 ? 'VOID' : '',
-            batch: lineIndex>0 ? 'VOID' : '',
-            uom: lineIndex>0 ? 'VOID' : '',
-            sap_qty: lineIndex>0 ? 0 : null,
-            physical_qty: lineIndex>0 ? 0 : null,
+            material: lineIndex > 0 ? 'VOID' : '',
+            description: lineIndex > 0 ? 'VOID' : '',
+            bin: lineIndex > 0 ? 'VOID' : '',
+            plant: '',
+            stock_category: '',
+            batch: '',
+            uom: '',
+            sap_qty: lineIndex > 0 ? 0 : null,
+            physical_qty: lineIndex > 0 ? 0 : null,
             is_void: lineIndex>0 ? 1 : 0,
             entered_by: null,
             entered_at: null
@@ -2784,7 +2939,9 @@ app.post(
 
       const recountLines = existing.filter(line =>
         Number(line.recount) === 1 &&
-        String(line.status || "").trim().toLowerCase() === "rc pending"
+        String(line.status || "").trim().toLowerCase() === "rc pending" &&
+        Number(line.is_void) !== 1 &&
+        String(line.material || "").trim().toUpperCase() !== "VOID"
       );
 
       if (!recountLines.length) {
@@ -2796,6 +2953,15 @@ app.post(
       const updates = [];
       for (const line of recountLines) {
         const entry = incoming.get(Number(line.id));
+        const material = clean(line.material);
+        const isVoid =
+          Number(line.is_void) === 1 ||
+          material.toUpperCase() === "VOID";
+
+        if (isVoid) {
+          continue;
+        }
+
         const qty = Number(entry.qty);
 
         if (entry.qty === null || entry.qty === "" || !Number.isSafeInteger(qty) || qty < 0) {
@@ -2808,7 +2974,8 @@ app.post(
           id: Number(line.id),
           lineNo: Number(line.line_no),
           material: clean(line.material),
-          qty
+          qty,
+          isVoid: false
         });
       }
 
@@ -2819,6 +2986,43 @@ app.post(
         await transaction.begin();
 
         for (const update of updates) {
+          if (update.isVoid) {
+            const voidResult = await transaction.request()
+              .input("pipNum", sql.NVarChar, code)
+              .input("ticketNumber", sql.Int, update.id)
+              .query(`
+                UPDATE INV.Tickets
+                SET Status = 'voided',
+                    TypeOfAdd = 'Cancelled',
+                    recount = 0,
+                    Material = 'VOID',
+                    LastUpdate = GETDATE()
+                WHERE PIPNum = @pipNum
+                  AND TicketNumber = @ticketNumber
+                  AND Status = 'rc pending'
+                  AND recount = 1
+              `);
+
+            if (voidResult.rowsAffected[0] !== 1) {
+              const error = new Error(`Recount row ${update.lineNo} is no longer pending`);
+              error.statusCode = 409;
+              throw error;
+            }
+
+            await transaction.request()
+              .input("pipNum", sql.NVarChar, code)
+              .input("ticketNumber", sql.Int, update.id)
+              .query(`
+                UPDATE INV.BOM_Complex_Catalog
+                SET Status = 'Voided',
+                    PI_Card_Qty = 0,
+                    MaterialCost = 0
+                WHERE PI_Card = @pipNum
+                  AND TicketNumber = @ticketNumber
+              `);
+            continue;
+          }
+
           const ticketResult = await transaction.request()
             .input("pipNum", sql.NVarChar, code)
             .input("ticketNumber", sql.Int, update.id)
@@ -2901,9 +3105,11 @@ app.post(
             Number(item.ticket_number ?? item.id) === update.id
           );
           if (!line) continue;
-          line.status = "rc confirmed";
+          line.status = update.isVoid ? "voided" : "rc confirmed";
           line.recount = 0;
           line.physical_qty = update.qty;
+          line.is_void = update.isVoid ? 1 : 0;
+          line.material = update.material;
           line.entered_by = userName;
           line.entered_at = new Date().toISOString();
         }
@@ -2911,7 +3117,7 @@ app.post(
         generatedCard.submitted_at = new Date().toISOString();
       }
 
-      return { counted: updates.length };
+      return { counted: updates.filter(update => !update.isVoid).length };
     }
 
     if (card.submitted_at && !card.is_recount) {
@@ -3029,6 +3235,10 @@ app.post(
         ? clean(input.material)
         : line.material;
 
+      if (material.toUpperCase() === "VOID") {
+        material = "";
+      }
+
       let description = blankCard
         ? clean(input.description)
         : line.description;
@@ -3037,12 +3247,22 @@ app.post(
         ? clean(input.bin)
         : line.bin;
 
+      if (clean(input.material).toUpperCase() === "VOID") {
+        description = "";
+        bin = "";
+      }
+
       let isVoid =
-        blankCard &&
-        !material &&
-        !description &&
-        !bin &&
-        (input.qty === null || input.qty === "");
+        clean(input.material).toUpperCase() === "VOID" ||
+        Number(line.is_void) === 1 ||
+        Number(line.isVoid) === 1 ||
+        !material ||
+        (
+          blankCard &&
+          !description &&
+          !bin &&
+          (input.qty === null || input.qty === "")
+        );
 
       let qty = isVoid ? null : input.qty;
 
@@ -3659,7 +3879,7 @@ async function readFinanceReconciliation(connection, material = null) {
         FROM INV.BOM_Complex_Catalog
         WHERE NULLIF(LTRIM(RTRIM(Material)), '') IS NOT NULL
           AND LOWER(LTRIM(RTRIM(COALESCE(Status, ''))))
-              NOT IN ('cancelled', 'canceled')
+              NOT IN ('cancelled', 'canceled', 'voided', 'void')
           AND (@material IS NULL OR LTRIM(RTRIM(Material)) = @material)
         GROUP BY LTRIM(RTRIM(Material))
       ),
